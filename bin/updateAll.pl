@@ -177,7 +177,22 @@ sub deploy {
 	# updated on success, so a failed run re-applies the same delta next time
 	# instead of losing it.
 	run("cp $deleted $applied");
-	`cd /15TB_2/gglusman/datasets/trials-papers && ./bin/run_update.sh pubmed &`;
+
+	# Hand the freshly deployed PubMed.db to the MedCPT encoders.
+	#
+	# The redirect is load-bearing, and this line ran without it until 2026-09-21. A
+	# backtick reads the child's stdout until EOF, and a backgrounded child inherits the
+	# write end of that pipe -- so `cmd &` in backticks blocks for the child's *full*
+	# duration and the trailing & buys nothing. Measured: 8 s of sleep, 8 s of blocking;
+	# with the redirect, 0 s. Every run of this script has been waiting out the whole
+	# papers encode before reaching doLog("done"), so the deploy's recorded runtime has
+	# been including it.
+	#
+	# To a log rather than /dev/null because run_update.sh is silent on success and prints
+	# only failures. A bare backtick in void context captures those and discards them,
+	# which is the worse half of the bug: a failing nightly encode produced no signal
+	# anywhere. See trials-papers/doc/pmc.md, "The redirect is load-bearing".
+	`cd /15TB_2/gglusman/datasets/trials-papers && ./bin/run_update.sh pubmed >>logs/hook-pubmed.log 2>&1 &`;
 	doLog("done");
 }
 
