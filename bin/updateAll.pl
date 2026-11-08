@@ -42,6 +42,8 @@ my $verifiedfile = "downloads.verified";        # md5-checked downloads, keyed b
 
 my($nodeploy, $skipdownload, $refreshidlist, $integritycheck) = (0, 0, 0, 0);
 my $verifyall = 0;
+my $notify = $ENV{PUBMED_NOTIFY} // 'gglusman@systemsbiology.org';   # set PUBMED_NOTIFY= (empty) to disable
+my @recentlog;
 foreach my $arg (@ARGV) {
 	if    ($arg eq '--full')            { $mode = 'full' }
 	elsif ($arg eq '--incremental')     { $mode = 'incremental' }
@@ -62,6 +64,7 @@ unless ($rc) {
 	my $error = $@ || 'unknown error';
 	chomp $error;
 	doLog("FAILED: $error");
+	notifyFailure($error);
 	unlink $candidate if $mode eq 'incremental' and !$keepcandidate;
 	exit 1;
 }
@@ -75,18 +78,17 @@ sub main {
 		# -N, not -nc: no-clobber keeps whatever is on disk forever, so a file
 		# that arrived corrupt was never refetched and every later run failed on
 		# it identically. Timestamping also picks up files NCBI revises in place.
-		run("wget -q -r -N 'ftp://ftp.ncbi.nlm.nih.gov/pubmed/updatefiles/'", allow_failure => 1);
+		run("wget -q -r -np -l1 -N -e robots=off 'https://ftp.ncbi.nlm.nih.gov/pubmed/updatefiles/'", allow_failure => 1);
 		verifyDownloads('updatefiles', 'baseline');
 		refreshDeletedList();
 	}
 
 	doLog("Extracting new content");
-	run("python3 bin/extract_incremental_xml.py baseline/*.gz updatefiles/*.gz >> extract-incremental.log");
+	run("python3 bin/extract_incremental_xml.py --outdir=sections --workers=4 baseline/*.gz updatefiles/*.gz >> extract-incremental.log");
 
-	if ($mode eq 'full' or $refreshidlist) {
-		doLog("Enumerating ids");
-		enumerateIds();
-	}
+	# v2: id.list.gz is no longer an input. The builder and the updater derive the winner section and pmcid per
+	# pmid from the sections themselves (highest PubMed article Version, then section; see doc/PUBMED-QUIRKS.md).
+	doLog("--refresh-idlist is a no-op in v2") if $refreshidlist;
 
 	$mode eq 'full' ? runFull() : runIncremental();
 }
@@ -94,7 +96,10 @@ sub main {
 sub runFull {
 	doLog("Rebuilding db from scratch");
 	unlink $builtfile;
-	run("python3 bin/buildPubMedSqlite.py --db $builtfile > pybuildSqlite.log");
+	# The info rewrite in key order sorts ~50 GB; keep that off the default temp dir.
+	my $tmpdir = "$stagedir/sqlite-tmp";
+	mkdir $tmpdir unless -d $tmpdir;
+	run("SQLITE_TMPDIR=$tmpdir python3 bin/buildPubMedSqlite.py --sections sections --db $builtfile > pybuildSqlite.log");
 	-s $builtfile or die "buildPubMedSqlite.py did not produce $builtfile";
 
 	doLog("Validating");
@@ -258,7 +263,7 @@ sub verifyDownloads {
 			# corruption matches both, so the local file has to go first.
 			doLog("WARNING: $path failed its md5 check; refetching");
 			unlink $path;
-			run("wget -q -O $path 'ftp://ftp.ncbi.nlm.nih.gov/pubmed/$dir/$name'", allow_failure => 1);
+			run("wget -q -O $path 'https://ftp.ncbi.nlm.nih.gov/pubmed/$dir/$name'", allow_failure => 1);
 			checkAndRecord($dir, $name, $verified)
 				or die "$path is still corrupt after refetching; NCBI may be serving a bad copy";
 			$repaired++;
@@ -383,7 +388,7 @@ sub enumerateIds {
 	}
 	open TODO, "| gzip -c >id.list.gz.new" or die "cannot write id.list.gz.new: $!";
 	while (my($id, $section) = each %section) {
-		print TODO join("\t", $id, $section, $pmc{$id}), "\n";
+		print TODO join("\t", $id, $section, $pmc{$id} // ""), "\n";
 	}
 	close TODO or die "failed writing id.list.gz.new";
 	rename "id.list.gz.new", "id.list.gz" or die "rename id.list.gz.new: $!";
@@ -406,7 +411,30 @@ sub run {
 sub doLog {
 	my $now = `date`;
 	chomp $now;
-	print join("\t", $now, @_), "\n";
+	my $line = join("\t", $now, @_);
+	print "$line\n";
+	push @recentlog, $line;
+	shift @recentlog if @recentlog > 40;
+}
+
+sub notifyFailure {
+	# Email the failure so a broken night is noticed that night, not days later.
+	# The cron output goes to a multi-GB build.log, so include the recent doLog
+	# lines here. A mail failure must never mask the original error.
+	my($error) = @_;
+	return unless $notify;
+	my $host = `hostname -s`;
+	chomp $host;
+	my $body = "PubMed nightly update ($mode) failed on $host.\n\nError: $error\n\n"
+	         . "Recent log lines:\n" . join("\n", @recentlog) . "\n\n"
+	         . "Full log: " . ($ENV{PWD} // '.') . "/build.log\n";
+	eval {
+		open my $mail, '|-', '/usr/bin/mail', '-s', "PubMed update FAILED ($mode) on $host", $notify
+			or die "cannot run mail: $!";
+		print $mail $body;
+		close $mail or die "mail exited nonzero";
+		1;
+	} or doLog("WARNING: could not send failure email: $@");
 }
 
 sub fulldirlist {
