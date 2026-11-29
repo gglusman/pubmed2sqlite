@@ -110,6 +110,9 @@ def main():
 	pt.set_state(conn, 'mode', 'full-v2')
 	pt.set_state(conn, 'built_at', time.strftime('%Y-%m-%dT%H:%M:%S'))
 	pt.set_state(conn, 'max_section', complete[-1] if complete else '')
+	yearfile = os.path.join(args.sections, 'BASELINE_YEAR')   # written by updateAll.pl; the incremental updater checks it
+	if os.path.exists(yearfile):
+		pt.set_state(conn, 'baseline_year', open(yearfile).read().strip())
 	pt.set_row_counts(conn, counts)
 	log('checkpointing')
 	pt.finalize_journal(conn)

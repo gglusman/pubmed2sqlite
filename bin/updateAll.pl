@@ -15,6 +15,10 @@
 #       Slower, but it is the ground truth: it re-derives id.list.gz, re-applies
 #       the whole deleted-pmid list, and defragments the file.
 #
+# Both modes first check the annual baseline (checkBaseline, doc/BASELINE.md) and change
+# nothing while NCBI serves a different baseline year from the installed one, or while the
+# local files do not all belong to one complete baseline. --check-baseline runs only that check.
+#
 # The reflink copy is what makes the incremental mode cheap. /ssd2 is XFS with
 # reflink=1, and staging and deployment live on the same filesystem, so copying
 # the 95GB database is a copy-on-write clone: metadata only, about a second, and
@@ -35,13 +39,18 @@ my $rollbackdays = 7;
 
 my $deleted      = "deleted.pmids.gz";          # latest downloaded from NCBI
 my $applied      = "deleted.pmids.applied.gz";  # the copy the deployed db reflects
-my $deletedurl   = "https://ftp.ncbi.nlm.nih.gov/pubmed/deleted.pmids.gz";
+my $ncbiurl      = $ENV{PUBMED_BASE_URL} // 'https://ftp.ncbi.nlm.nih.gov/pubmed';   # override for testing
+my $deletedurl   = "$ncbiurl/deleted.pmids.gz";
+my $yearfile     = "sections/BASELINE_YEAR";    # which baseline year sections/ was extracted from, e.g. 26
+my $mailer       = $ENV{PUBMED_MAILER} // '/ssd2/system/bin/email_notify';           # override for testing
 
 my $mode = 'incremental';
 my $verifiedfile = "downloads.verified";        # md5-checked downloads, keyed by size+mtime
 
 my($nodeploy, $skipdownload, $refreshidlist, $integritycheck) = (0, 0, 0, 0);
 my $verifyall = 0;
+my $checkonly = 0;
+my $paused;     # set to a mail subject when the baseline check refuses the run
 my $notify = $ENV{PUBMED_NOTIFY} // 'configured';   # '' disables; an address overrides; otherwise the recipient configured for /ssd2/system/bin/email_notify
 my @recentlog;
 foreach my $arg (@ARGV) {
@@ -52,12 +61,19 @@ foreach my $arg (@ARGV) {
 	elsif ($arg eq '--refresh-idlist')  { $refreshidlist = 1 }
 	elsif ($arg eq '--integrity-check') { $integritycheck = 1 }
 	elsif ($arg eq '--verify-downloads'){ $verifyall = 1 }
-	else { die "usage: $0 [--full|--incremental] [--no-deploy] [--skip-download] [--refresh-idlist] [--integrity-check] [--verify-downloads]\n" }
+	elsif ($arg eq '--check-baseline')  { $checkonly = 1 }
+	else { die "usage: $0 [--full|--incremental] [--no-deploy] [--skip-download] [--refresh-idlist] [--integrity-check] [--verify-downloads] [--check-baseline]\n" }
 }
 
 # Set when a candidate database is worth keeping for inspection rather than
 # being cleaned up by the error handler.
 my $keepcandidate = 0;
+
+if ($checkonly) {      # reports only: changes nothing, mails nothing
+	my $ok = eval { checkBaseline(); 1 };
+	print $ok ? "baseline check passed\n" : "baseline check REFUSES updates: $@";
+	exit($ok ? 0 : 1);
+}
 
 my $rc = eval { main(); 1 };
 unless ($rc) {
@@ -65,7 +81,7 @@ unless ($rc) {
 	chomp $error;
 	doLog("FAILED: $error");
 	notifyFailure($error);
-	unlink $candidate if $mode eq 'incremental' and !$keepcandidate;
+	unlink $candidate if $mode eq 'incremental' and !$keepcandidate and !$paused;
 	exit 1;
 }
 exit 0;
@@ -74,13 +90,15 @@ exit 0;
 ###
 sub main {
 	doLog("Initiating update (mode: $mode)");
+	checkBaseline();    # before anything is downloaded or changed
 	unless ($skipdownload) {
 		# -N, not -nc: no-clobber keeps whatever is on disk forever, so a file
 		# that arrived corrupt was never refetched and every later run failed on
 		# it identically. Timestamping also picks up files NCBI revises in place.
-		run("wget -q -r -np -l1 -N -e robots=off 'https://ftp.ncbi.nlm.nih.gov/pubmed/updatefiles/'", allow_failure => 1);
+		run("wget -q -r -np -l1 -N -e robots=off '$ncbiurl/updatefiles/'", allow_failure => 1);
 		verifyDownloads('updatefiles', 'baseline');
 		refreshDeletedList();
+		checkBaseline();    # again: NCBI may have switched baselines while we were downloading
 	}
 
 	doLog("Extracting new content");
@@ -236,6 +254,71 @@ sub noop {
 	return $json =~ /"noop":\s*true/ ? 1 : 0;
 }
 
+sub checkBaseline {
+	# NCBI replaces the whole baseline once a year: file names move to a new year prefix and
+	# numbering restarts at 0001. Sections are named by that number alone and an existing one is
+	# never re-extracted, so new-year files would be silently skipped or mixed with old content.
+	# Refuse to update unless NCBI's baseline is the installed one: every local file and
+	# sections/ from the same year, and the local baseline complete. Installing: doc/BASELINE.md.
+	my %local = map { $_ => [ grep { /^pubmed\d+n\d+\.xml\.gz$/ } fulldirlist($_) ] } qw(baseline updatefiles);
+	my %installed = baselineYears(@{ $local{baseline} });
+	keys %installed == 1
+		or refuse("baseline/ holds files of " . scalar(keys %installed) . " baseline years; expected exactly one");
+	my($year) = keys %installed;
+
+	my %remote = map { $_ => [ remoteFiles($_) ] } qw(baseline updatefiles);
+	my %offered = baselineYears(@{ $remote{baseline} }, @{ $remote{updatefiles} });
+	my @other = sort grep { $_ ne $year } keys %offered;
+	refuse("NCBI is serving the 20$other[-1] baseline; the installed one is 20$year", 'new annual baseline') if @other;
+
+	my %have = map { $_ => 1 } @{ $local{baseline} };
+	my @missing = grep { !$have{$_} } @{ $remote{baseline} };
+	refuse(sprintf("the 20%s baseline is incomplete here: %d of NCBI's %d files are missing from baseline/",
+		$year, scalar @missing, scalar @{ $remote{baseline} })) if @missing;
+
+	my @stray = grep { !/^pubmed\Q$year\En/ } @{ $local{updatefiles} };
+	refuse(scalar(@stray) . " files in updatefiles/ are not from the installed 20$year baseline (e.g. $stray[0])") if @stray;
+
+	my @sections = grep { !/^\./ and -d "sections/$_" } fulldirlist('sections');
+	if (@sections) {
+		my $of = '';
+		if (open my $fh, '<', $yearfile) { $of = <$fh> // ''; close $fh; $of =~ s/\s+//g; }
+		refuse("$yearfile is " . ($of eq '' ? "missing or empty" : "'$of'") . " but the installed baseline is '$year': "
+			. "sections/ must be extracted afresh from the installed baseline") unless $of eq $year;
+	} elsif (!$checkonly) {
+		# an empty sections/ is about to be filled from these files: record which they are
+		-d 'sections' or mkdir 'sections' or die "mkdir sections: $!";
+		open my $fh, '>', $yearfile or die "write $yearfile: $!";
+		print $fh "$year\n";
+		close $fh or die "write $yearfile: $!";
+	}
+}
+
+sub refuse {
+	my($why, $what) = @_;
+	$paused = "PubMed updates PAUSED: " . ($what // 'baseline check');
+	die "$why. Nothing in PubMed will be updated until this is resolved (doc/BASELINE.md).\n";
+}
+
+sub baselineYears {
+	my %years;
+	/^pubmed(\d+)n\d+\.xml\.gz$/ and $years{$1}++ foreach @_;
+	return %years;
+}
+
+sub remoteFiles {
+	# The archive names in one of NCBI's directory listings. Not knowing is treated as a refusal:
+	# updating without the check is what it exists to prevent.
+	my($dir) = @_;
+	my $url = "$ncbiurl/$dir/";
+	my $html = `wget -q -O - --tries=3 --timeout=60 '$url'`;
+	die "could not read NCBI's listing $url, so a new baseline cannot be ruled out; nothing updated\n" if $?;
+	my %names;
+	$names{$1} = 1 while $html =~ /\b(pubmed\d+n\d+\.xml\.gz)(?![.\w])/g;
+	keys %names or die "NCBI's listing $url names no pubmed*.xml.gz files (format changed?); nothing updated\n";
+	return sort keys %names;
+}
+
 sub verifyDownloads {
 	# NCBI ships an .md5 sidecar next to every archive; nothing used to read
 	# them. On 2026-09-07 and 09-08 two update files arrived corrupt -- same
@@ -263,7 +346,7 @@ sub verifyDownloads {
 			# corruption matches both, so the local file has to go first.
 			doLog("WARNING: $path failed its md5 check; refetching");
 			unlink $path;
-			run("wget -q -O $path 'https://ftp.ncbi.nlm.nih.gov/pubmed/$dir/$name'", allow_failure => 1);
+			run("wget -q -O $path '$ncbiurl/$dir/$name'", allow_failure => 1);
 			checkAndRecord($dir, $name, $verified)
 				or die "$path is still corrupt after refetching; NCBI may be serving a bad copy";
 			$repaired++;
@@ -425,11 +508,13 @@ sub notifyFailure {
 	return unless $notify;
 	my $host = `hostname -s`;
 	chomp $host;
-	my $body = "PubMed nightly update ($mode) failed on $host.\n\nError: $error\n\n"
+	my $subject = $paused // "PubMed update FAILED ($mode) on $host";
+	my $what = $paused ? "was not run on $host (the deployed database is unchanged)" : "failed on $host";
+	my $body = "PubMed nightly update ($mode) $what.\n\n" . ($paused ? "Reason" : "Error") . ": $error\n\n"
 	         . "Recent log lines:\n" . join("\n", @recentlog) . "\n\n"
 	         . "Full log: " . ($ENV{PWD} // '.') . "/build.log\n";
 	eval {
-		open my $mail, '|-', '/ssd2/system/bin/email_notify', '-s', "PubMed update FAILED ($mode) on $host",
+		open my $mail, '|-', $mailer, '-s', $subject,
 			($notify eq 'configured' ? () : ('-t', $notify))
 			or die "cannot run email_notify: $!";
 		print $mail $body;
