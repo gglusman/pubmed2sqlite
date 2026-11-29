@@ -42,7 +42,7 @@ my $verifiedfile = "downloads.verified";        # md5-checked downloads, keyed b
 
 my($nodeploy, $skipdownload, $refreshidlist, $integritycheck) = (0, 0, 0, 0);
 my $verifyall = 0;
-my $notify = $ENV{PUBMED_NOTIFY} // 'gglusman@systemsbiology.org';   # set PUBMED_NOTIFY= (empty) to disable
+my $notify = $ENV{PUBMED_NOTIFY} // 'configured';   # '' disables; an address overrides; otherwise the recipient configured for /ssd2/system/bin/email_notify
 my @recentlog;
 foreach my $arg (@ARGV) {
 	if    ($arg eq '--full')            { $mode = 'full' }
@@ -429,8 +429,9 @@ sub notifyFailure {
 	         . "Recent log lines:\n" . join("\n", @recentlog) . "\n\n"
 	         . "Full log: " . ($ENV{PWD} // '.') . "/build.log\n";
 	eval {
-		open my $mail, '|-', '/usr/bin/mail', '-s', "PubMed update FAILED ($mode) on $host", $notify
-			or die "cannot run mail: $!";
+		open my $mail, '|-', '/ssd2/system/bin/email_notify', '-s', "PubMed update FAILED ($mode) on $host",
+			($notify eq 'configured' ? () : ('-t', $notify))
+			or die "cannot run email_notify: $!";
 		print $mail $body;
 		close $mail or die "mail exited nonzero";
 		1;
