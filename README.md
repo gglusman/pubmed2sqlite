@@ -45,7 +45,7 @@ Cron:
 | enumerate | `updateAll.pl` (`--full` only) | rebuilds `id.list.gz`: pmid → winning section → pmcid, minus deleted PMIDs |
 | build / update | `bin/buildPubMedSqlite.py` or `bin/updatePubMedSqlite.py` | |
 | validate | `bin/checkPubMedSqlite.py` | gate; non-zero exit means do not deploy |
-| deploy | `updateAll.pl` | rollback snapshot, then `rename(2)` into `/ssd2/sqlite/` |
+| deploy | `updateAll.pl` | rollback snapshot, `rename(2)` into `/ssd2/sqlite/`, then drop all but the three newest snapshots |
 
 `bin/pubmed_tables.py` holds the table definitions and the row parsing that the full
 and incremental paths share, so the two cannot drift apart in how they read a
@@ -112,7 +112,8 @@ Seeding verifies itself: the newest sections' records must actually be present i
 
 **Rollback.** Each deploy first takes a reflink snapshot of the outgoing database in
 `/ssd2/gglusman/PubMed.rollback/` (near-instant, costs only the blocks that later
-diverge; pruned after 7 days). To revert:
+diverge). Once the new database is in place, only the three newest snapshots are kept;
+one renamed by hand (any suffix after the time stamp) is left alone. To revert:
 
 ```
 mv /ssd2/gglusman/PubMed.rollback/PubMed.db.<stamp> /ssd2/sqlite/PubMed.db

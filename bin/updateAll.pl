@@ -35,7 +35,7 @@ my $builtfile    = "$stagedir/PubMed.db";       # what a full rebuild produces
 my $candidate    = "$stagedir/PubMed.db.new";   # what an incremental run patches
 my $summaryfile  = "$stagedir/PubMed.update.json";
 my $rollbackdir  = "$stagedir/PubMed.rollback";
-my $rollbackdays = 7;
+my $rollbackkeep = 3;                           # rollback snapshots kept; older ones go after a deploy
 
 my $deleted      = "deleted.pmids.gz";          # latest downloaded from NCBI
 my $applied      = "deleted.pmids.applied.gz";  # the copy the deployed db reflects
@@ -201,6 +201,8 @@ sub deploy {
 	# instead of losing it.
 	run("cp $deleted $applied");
 
+	pruneSnapshots();
+
 	# Hand the freshly deployed PubMed.db to the MedCPT encoders.
 	#
 	# The redirect is load-bearing, and this line ran without it until 2026-09-21. A
@@ -228,15 +230,23 @@ sub snapshot {
 	my @t = localtime;
 	my $stamp = sprintf("%04d%02d%02d-%02d%02d", $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1]);
 	my $snap = "$rollbackdir/PubMed.db.$stamp";
+	my $existed = -e $snap;
 	if (reflink($deployedfile, $snap)) {
 		doLog("rollback snapshot: $snap");
 	} else {
+		unlink $snap unless $existed;   # an empty leftover would count as one of the snapshots kept
 		doLog("WARNING: could not snapshot $deployedfile; deploying without a rollback copy");
 	}
-	foreach my $old (glob "$rollbackdir/PubMed.db.*") {
-		next unless -M $old > $rollbackdays;
+}
+
+sub pruneSnapshots {
+	# Called only once the new database is in place, so a run that does not deploy removes nothing. Keeps the
+	# newest $rollbackkeep by the stamp in the name; a copy renamed by hand (any suffix) is left alone.
+	my @snaps = sort grep { m{/PubMed\.db\.\d{8}-\d{4}$} } glob "$rollbackdir/PubMed.db.*";
+	while (@snaps > $rollbackkeep) {
+		my $old = shift @snaps;
 		doLog("pruning old snapshot $old");
-		unlink $old;
+		unlink $old or doLog("WARNING: could not remove $old: $!");
 	}
 }
 
