@@ -102,7 +102,7 @@ sub main {
 	}
 
 	doLog("Extracting new content");
-	run("python3 bin/extract_incremental_xml.py --outdir=sections --workers=4 baseline/*.gz updatefiles/*.gz >> extract-incremental.log");
+	run("python3 bin/extract_incremental_xml.py --outdir=sections --workers=4 baseline/*.gz updatefiles/*.gz >> logs/extract-incremental.log");
 
 	# v2: id.list.gz is no longer an input. The builder and the updater derive the winner section and pmcid per
 	# pmid from the sections themselves (highest PubMed article Version, then section; see doc/PUBMED-QUIRKS.md).
@@ -117,7 +117,7 @@ sub runFull {
 	# The info rewrite in key order sorts ~50 GB; keep that off the default temp dir.
 	my $tmpdir = "$stagedir/sqlite-tmp";
 	mkdir $tmpdir unless -d $tmpdir;
-	run("SQLITE_TMPDIR=$tmpdir python3 bin/buildPubMedSqlite.py --sections sections --db $builtfile > pybuildSqlite.log");
+	run("SQLITE_TMPDIR=$tmpdir python3 bin/buildPubMedSqlite.py --sections sections --db $builtfile > logs/pybuildSqlite.log");
 	-s $builtfile or die "buildPubMedSqlite.py did not produce $builtfile";
 
 	doLog("Validating");
@@ -512,7 +512,7 @@ sub doLog {
 
 sub notifyFailure {
 	# Email the failure so a broken night is noticed that night, not days later.
-	# The cron output goes to a multi-GB build.log, so include the recent doLog
+	# The cron output goes to a multi-GB logs/build.log, so include the recent doLog
 	# lines here. A mail failure must never mask the original error.
 	my($error) = @_;
 	return unless $notify;
@@ -522,7 +522,7 @@ sub notifyFailure {
 	my $what = $paused ? "was not run on $host (the deployed database is unchanged)" : "failed on $host";
 	my $body = "PubMed nightly update ($mode) $what.\n\n" . ($paused ? "Reason" : "Error") . ": $error\n\n"
 	         . "Recent log lines:\n" . join("\n", @recentlog) . "\n\n"
-	         . "Full log: " . ($ENV{PWD} // '.') . "/build.log\n";
+	         . "Full log: " . ($ENV{PWD} // '.') . "/logs/build.log\n";
 	eval {
 		open my $mail, '|-', $mailer, '-s', $subject,
 			($notify eq 'configured' ? () : ('-t', $notify))

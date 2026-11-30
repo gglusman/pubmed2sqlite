@@ -32,8 +32,8 @@ a partially written database.
 Cron:
 
 ```
-0 23 * * 0-5 cd /15TB_1/users/gglusman/PubMed ; nice bin/updateAll.pl --incremental >> build.log 2>&1
-0 23 * * 6   cd /15TB_1/users/gglusman/PubMed ; nice bin/updateAll.pl --full        >> build.log 2>&1
+0 23 * * 0-5 cd /15TB_1/users/gglusman/PubMed ; nice bin/updateAll.pl --incremental >> logs/build.log 2>&1
+0 23 * * 6   cd /15TB_1/users/gglusman/PubMed ; nice bin/updateAll.pl --full        >> logs/build.log 2>&1
 ```
 
 ## Pipeline
@@ -138,7 +138,7 @@ bin/updateAll.pl --full
 
 ## Legacy
 
-`bin/extract.pl`, `bin/extract-incremental-*.pl`, `bin/buildSqlite.pl`,
-`bin/buildTableIDs.*`, `bin/collect*.pl`, `bin/enumerateIDs*.pl`, `bin/addPMC.pl`,
-`bin/idtypes.pl`, `bin/updateAll-old.pl` and `bin/buildAbstractIndex.py` are earlier
-versions or one-off tools, kept for reference. None are in the nightly path.
+Earlier versions, cutover copies (`*-v1.*`, `*V2.*`, `*_v2.py`) and one-off tools are in
+`bin/old/` (moved 2026-11-30), and old log files in `logs/`; neither is in git. `bin/` holds
+only the six scripts of the nightly path. The current runs write their logs to `logs/` too:
+`build.log` (cron), `extract-incremental.log` and `pybuildSqlite.log` (`updateAll.pl`).
